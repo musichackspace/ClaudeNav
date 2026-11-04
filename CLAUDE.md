@@ -157,6 +157,27 @@ removes both agents.
   EINVAL — mostly a Windows/PATH problem); the UI swaps the cryptic
   "spawn claude ENOENT" for the server's plain message plus a **"Fix setup"**
   button that opens a help dialog fed by `/api/setup-help`.
+- `GET /api/auth-status` / `POST /api/auth-token {token}` — the **backup
+  sign-in**. The normal login is a short-lived access token + rotating refresh
+  token; when the refresh fails ("OAuth session expired and could not be
+  refreshed") every headless turn fails until a terminal `/login`. The user can
+  save a ~1-year token from `claude setup-token` (opened in a terminal via
+  `/api/open {setupToken:true}`, pasted back into the **🔑 Sign-in** dialog).
+  It's checked against `/v1/models` (only a 401 rejects), then stored in the
+  macOS Keychain (`ClaudeNav-long-lived-token`, written via `security -i` so the
+  secret never hits argv) or, off macOS, in `~/.claude/claudenav-auth.json`
+  (0600; that file also holds the non-secret state). `{token:null}` removes it.
+  **Normal login first**: the backup only has inference scope (no claude.ai
+  connectors), so `shouldUseBackup()` picks it only when the normal login is
+  known-broken — a turn on it failed auth and the stored credential's
+  fingerprint (`credFp`, a hash — never the secret) hasn't changed since (a
+  fresh `/login` switches back automatically), or its refresh token itself has
+  expired. It's passed as `CLAUDE_CODE_OAUTH_TOKEN` (`claudeEnv`) to turns and
+  the assess/handover one-shots. A turn that fails auth on the normal login
+  having done no work is **re-run on the backup automatically** — the user sees
+  a reply, not an error. If the backup itself is rejected it's flagged `bad`
+  (normal login is tried again) and the UI asks for a new one. A
+  `CLAUDE_CODE_OAUTH_TOKEN` already in ClaudeNav's own env always wins.
 - `GET /api/setup-help` — `{platform, resolved, claudeBin, message, docs,
   steps:[{text, cmd?}]}`: platform-aware guidance for locating/pointing at the
   `claude` binary (Windows uses `where`/`setx CLAUDE_BIN`, Unix uses
@@ -345,11 +366,15 @@ removes both agents.
   than a bare `spawn claude ENOENT`. Set `CLAUDE_BIN` to fix. The startup log
   prints the resolved path (`[claudenav] using claude binary: …`, with
   `(NOT FOUND — set CLAUDE_BIN)` appended when unresolved).
-- **Auth failures in headless turns**: an expired/revoked OAuth token surfaces
-  as API 401 text (`AUTH_ERR_RE`), sometimes with exit 0 (the failure lands in
-  an error `result`). `drainQueue` matches it and sets a "re-login via `/login`"
-  chat error instead of a bare exit code; the auth message wins even when the
-  CLI exits clean. Fix is user-side: `claude` → `/login` in a terminal, retry.
+- **Auth failures in headless turns**: the CLI writes a *synthetic* assistant
+  record tagged `error:"authentication_failed"` (e.g. "Failed to authenticate:
+  OAuth session expired and could not be refreshed"), plus an error `result`,
+  often with exit 0. `pumpLogs` keys on that tag structurally (and
+  `AUTH_ERR_RE` on the error result / stderr); the old regex alone missed the
+  "could not be refreshed" wording, so the failure rendered as ordinary Claude
+  prose with no fix offered. The chat error offers **"Fix sign-in"** (the
+  backup-token dialog, see `/api/auth-token`) and the auth message wins even
+  when the CLI exits clean.
 - **Usage/rate limits in headless turns**: hitting your token quota surfaces as
   a 429 / "usage limit reached" (`USAGE_ERR_RE`), often with exit 0 like auth.
   `drainQueue` sets a plain-language chat error via `usageErrorMessage` — with

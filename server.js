@@ -559,6 +559,13 @@ function buildLoginCommand() {
   return `cd ${shQuote(os.homedir())} && echo 'Re-authenticating Claude — if login does not start automatically, type /login' && claude /login`;
 }
 
+// `claude setup-token` mints the long-lived token ClaudeNav keeps as a backup
+// sign-in (see shouldUseBackup). It's a browser flow that prints the token at
+// the end, so the user pastes it back into ClaudeNav.
+function buildSetupTokenCommand() {
+  return `cd ${shQuote(os.homedir())} && echo 'Creating a long-lived Claude token — approve in the browser, then copy the sk-ant-oat… token it prints and paste it into ClaudeNav.' && claude setup-token`;
+}
+
 // Connecting a GitHub account (for the website wizard) is also interactive-only
 // — `gh auth login` runs its own browser/device flow — so we open a terminal
 // with it already running, same pattern as the Claude re-login above.
@@ -606,9 +613,10 @@ function openUrl(rawUrl, cb) {
 // and session-resume sets the window's cwd via the spawn option instead of a
 // `cd` — so there's nothing to quote and no injection surface. `start`'s first
 // argument is the window title.
-function openTerminalWindows({ cwd, sessionId, login, ghLogin }, cb) {
+function openTerminalWindows({ cwd, sessionId, login, ghLogin, setupToken }, cb) {
   let command, startCwd;
   if (ghLogin) command = 'gh auth login';
+  else if (setupToken) command = 'claude setup-token';
   else if (login) command = 'claude /login';
   else {
     if (sessionId && !/^[\w-]+$/.test(sessionId)) return cb(new Error('bad session id'));
@@ -634,8 +642,9 @@ function openTerminalWindows({ cwd, sessionId, login, ghLogin }, cb) {
 // builds; `; exec bash` keeps the window open after it finishes so the user can
 // read the result. bash + args go through the spawn array (no shell re-quoting).
 // `-e` is honored by most; gnome-terminal wants `--`, xfce4-terminal wants `-x`.
-function openTerminalLinux({ cwd, sessionId, login, ghLogin }, cb) {
+function openTerminalLinux({ cwd, sessionId, login, ghLogin, setupToken }, cb) {
   const shellCmd = ghLogin ? buildGhLoginCommand()
+    : setupToken ? buildSetupTokenCommand()
     : login ? buildLoginCommand()
     : buildShellCommand({ cwd, sessionId });
   const inner = `${shellCmd}; exec bash`;
@@ -651,7 +660,7 @@ function openTerminalLinux({ cwd, sessionId, login, ghLogin }, cb) {
     if (i >= attempts.length) {
       return cb(new Error('no terminal emulator found (tried x-terminal-emulator, gnome-terminal, '
         + 'konsole, xfce4-terminal, xterm) — '
-        + (ghLogin ? 'run `gh auth login`' : login ? 'run `claude /login`' : 'resume from a terminal') + ' yourself'));
+        + (ghLogin ? 'run `gh auth login`' : setupToken ? 'run `claude setup-token`' : login ? 'run `claude /login`' : 'resume from a terminal') + ' yourself'));
     }
     const [bin, args] = attempts[i++];
     let settled = false;
@@ -666,13 +675,14 @@ function openTerminalLinux({ cwd, sessionId, login, ghLogin }, cb) {
   tryNext();
 }
 
-function openTerminal({ cwd, sessionId, app, login, ghLogin }, cb) {
-  if (!login && !ghLogin && !cwd) return cb(new Error('missing cwd'));
+function openTerminal({ cwd, sessionId, app, login, ghLogin, setupToken }, cb) {
+  if (!login && !ghLogin && !setupToken && !cwd) return cb(new Error('missing cwd'));
 
-  if (process.platform === 'win32') return openTerminalWindows({ cwd, sessionId, login, ghLogin }, cb);
-  if (process.platform !== 'darwin') return openTerminalLinux({ cwd, sessionId, login, ghLogin }, cb);
+  if (process.platform === 'win32') return openTerminalWindows({ cwd, sessionId, login, ghLogin, setupToken }, cb);
+  if (process.platform !== 'darwin') return openTerminalLinux({ cwd, sessionId, login, ghLogin, setupToken }, cb);
 
   const shellCmd = ghLogin ? buildGhLoginCommand()
+    : setupToken ? buildSetupTokenCommand()
     : login ? buildLoginCommand()
     : buildShellCommand({ cwd, sessionId });
   const script = appleScriptFor(app === 'iTerm' ? 'iTerm' : 'Terminal', shellCmd);
@@ -1022,7 +1032,7 @@ function persistRuns() {
   for (const [id, e] of runningChats) {
     if (!e.pid) continue;
     obj[id] = { pid: e.pid, startedAt: e.startedAt, cwd: e.cwd,
-      outFile: e.outFile, errFile: e.errFile, mode: e.mode, model: e.model };
+      outFile: e.outFile, errFile: e.errFile, mode: e.mode, model: e.model, usedBackup: !!e.usedBackup };
   }
   try { fs.writeFileSync(RUNS_FILE, JSON.stringify(obj)); } catch {}
 }
@@ -1301,8 +1311,11 @@ function pauseForQuestion(sessionId) {
 // Match those so the UI can say "re-login" instead of a bare exit code. Only
 // matched against an error result's message / stderr (see errorSignalText) so a
 // turn that merely *quotes* "/login" in its output doesn't false-flag.
-const AUTH_ERR_RE = /API Error: 401|invalid authentication|invalid api key|authentication_error|OAuth token (?:has )?(?:expired|been revoked)|please run \/login/i;
-const AUTH_ERR_MSG = 'Claude CLI authentication failed (401) — open a terminal, run `claude`, then `/login` to re-authenticate, and retry';
+const AUTH_ERR_RE = /API Error: 401|Failed to authenticate|OAuth session expired|invalid authentication|invalid api key|authentication_error|OAuth token (?:has )?(?:expired|been revoked)|please run \/login/i;
+const AUTH_ERR_MSG = 'Claude’s sign-in has expired and couldn’t renew itself, so this turn didn’t run. '
+  + 'Click “Fix sign-in” to sign in again — and save a long-lived token so this can’t stop you again.';
+const AUTH_BACKUP_BAD_MSG = 'Your saved long-lived Claude token was rejected (expired or revoked), so this turn didn’t run. '
+  + 'Click “Fix sign-in” to create a new one.';
 
 // Usage/rate limits are the other "not your fault, and a bare exit code is
 // useless" failure. The CLI reports them as a 429 or a "usage limit reached"
@@ -1405,7 +1418,18 @@ function pumpLogs(sessionId, flush) {
           }
           // A terminal `result` line means the turn actually finished — that's
           // how we tell "done" from "interrupted" when reattaching to a pid.
-          try { const o = JSON.parse(line); if (o.type === 'result') { e.sawResult = true; if (o.is_error) e.sawErrResult = true; } trackActivity(e, o); } catch {}
+          try {
+            const o = JSON.parse(line);
+            if (o.type === 'result') { e.sawResult = true; if (o.is_error) e.sawErrResult = true; }
+            // The CLI's own auth-failure record: a synthetic assistant message
+            // tagged error:"authentication_failed" (structural — prose can't
+            // forge it). Any other assistant output means the turn did real work.
+            if (o.type === 'assistant') {
+              if (o.error === 'authentication_failed') e.sawAuth = true;
+              else if (o.message && o.message.model !== '<synthetic>') e.didWork = true;
+            }
+            trackActivity(e, o);
+          } catch {}
           ingestStreamLine(sessionId, line);
         }
       }
@@ -1459,12 +1483,26 @@ function finalizeTurn(sessionId, err, opts = {}) {
   // a turn that finished cleanly just before we noticed the pid is gone is done,
   // not interrupted.
   const interrupted = !!opts.interrupted && !e.sawResult;
+  if (!e.killed && e.sawAuth) {
+    noteAuthFailure(!!e.usedBackup);
+    // The normal login just died but a backup token is saved: run the same
+    // message again on the backup, so the user never sees the failure. Only if
+    // the turn did nothing else (an auth failure lands before any work).
+    if (!e.usedBackup && !e.didWork && e.text && shouldUseBackup()) {
+      console.log(`[claudenav] sign-in failed for ${sessionId}; retrying on the saved long-lived token`);
+      try { fs.rmSync(e.outFile, { force: true }); fs.rmSync(e.errFile, { force: true }); } catch {}
+      lastChatError.delete(sessionId);
+      lastChatErrorKind.delete(sessionId);
+      spawnTurn(sessionId, e.text, e.cwd, e.mode, e.model);
+      return;
+    }
+  }
   if (!e.killed && (err || e.sawAuth || e.sawUsage || interrupted)) {
     // Precedence: auth (401) > usage (429/limit) > missing binary > interrupted
     // > generic. Auth/usage surface even on exit 0, so they win over a code.
     let msg, kind = null;
     const spawnFailed = err && (err.code === 'ENOENT' || err.code === 'EINVAL');
-    if (e.sawAuth) { msg = AUTH_ERR_MSG; kind = 'auth'; }
+    if (e.sawAuth) { msg = e.usedBackup ? AUTH_BACKUP_BAD_MSG : AUTH_ERR_MSG; kind = 'auth'; }
     else if (e.sawUsage) { msg = usageErrorMessage(e.usageErrLine); kind = 'usage'; }
     else if (spawnFailed) { msg = MISSING_BIN_MSG; kind = 'missing'; }
     else if (interrupted) { msg = INTERRUPTED_MSG; kind = 'interrupted'; }
@@ -1508,7 +1546,7 @@ function spawnTurn(sessionId, text, cwd, mode, model) {
 
   const outFile = path.join(TURNS_DIR, sessionId + '.out');
   const errFile = path.join(TURNS_DIR, sessionId + '.err');
-  let outFd = null, errFd = null, child;
+  let outFd = null, errFd = null, child, usedBackup = false;
   try {
     outFd = fs.openSync(outFile, 'w');         // truncate any prior turn's logs
     errFd = fs.openSync(errFile, 'w');
@@ -1521,8 +1559,11 @@ function spawnTurn(sessionId, text, cwd, mode, model) {
     // long script Claude runs (e.g. an API retry loop) showed nothing until it
     // exited — Claude, and its background-task output file, saw no progress for
     // minutes. Unbuffered output lets it watch progress as it happens.
+    // Normal login unless it's known-broken and a long-lived token is saved
+    // (see shouldUseBackup).
+    usedBackup = shouldUseBackup();
     child = spawn(CLAUDE_BIN, args, { cwd, stdio: ['pipe', outFd, errFd], detached: true,
-      env: { ...process.env, PYTHONUNBUFFERED: process.env.PYTHONUNBUFFERED || '1' } });
+      env: claudeEnv(usedBackup) });
   } catch (err) {
     try { if (outFd != null) fs.closeSync(outFd); } catch {}
     try { if (errFd != null) fs.closeSync(errFd); } catch {}
@@ -1534,7 +1575,7 @@ function spawnTurn(sessionId, text, cwd, mode, model) {
   try { fs.closeSync(outFd); fs.closeSync(errFd); } catch {} // the child holds its own dups
   child.unref();
 
-  const e = mkEntry(sessionId, { pid: child.pid, child, cwd, mode, model, outFile, errFile });
+  const e = mkEntry(sessionId, { pid: child.pid, child, cwd, mode, model, outFile, errFile, usedBackup, text });
   e.stdin = child.stdin;
   child.stdin.on('error', () => { e.inputEnded = true; }); // EPIPE if the CLI already exited
   livePartial.set(sessionId, { text: '', tools: [], ask: null, updatedAt: Date.now() });
@@ -1663,7 +1704,7 @@ function pidIsTurn(pid, sessionId) {
 function reattachTurn(sessionId, r) {
   const e = mkEntry(sessionId, {
     pid: r.pid, child: null, cwd: r.cwd, mode: r.mode, model: r.model,
-    outFile: r.outFile, errFile: r.errFile,
+    outFile: r.outFile, errFile: r.errFile, usedBackup: !!r.usedBackup,
   });
   e.startedAt = r.startedAt || Date.now();
   e.reattached = true;
@@ -1848,24 +1889,159 @@ function selfUpdate({ pull }, cb) {
 // Same source the CLI uses: GET /api/oauth/usage with the stored OAuth token.
 // ---------------------------------------------------------------------------
 
-// The OAuth access token lives in the macOS Keychain (Claude Code-credentials)
-// or, on other platforms, in ~/.claude/.credentials.json.
-function readOAuthToken() {
+// The CLI's OAuth credentials ({accessToken, refreshToken, expiresAt,
+// refreshTokenExpiresAt, …}) live in the macOS Keychain (Claude
+// Code-credentials) or, on other platforms, in ~/.claude/.credentials.json.
+function readPrimaryCreds() {
   try {
     const raw = fs.readFileSync(path.join(os.homedir(), '.claude', '.credentials.json'), 'utf8');
-    const tok = JSON.parse(raw)?.claudeAiOauth?.accessToken;
-    if (tok) return tok;
+    const c = JSON.parse(raw)?.claudeAiOauth;
+    if (c && c.accessToken) return c;
   } catch {}
   if (process.platform === 'darwin') {
     try {
       const raw = execFileSync('security',
         ['find-generic-password', '-s', 'Claude Code-credentials', '-w'],
-        { encoding: 'utf8' });
-      const tok = JSON.parse(raw)?.claudeAiOauth?.accessToken;
-      if (tok) return tok;
+        { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+      const c = JSON.parse(raw)?.claudeAiOauth;
+      if (c && c.accessToken) return c;
     } catch {}
   }
   return null;
+}
+function readOAuthToken() {
+  const c = readPrimaryCreds();
+  return c ? c.accessToken : null;
+}
+
+// ---------------------------------------------------------------------------
+// Backup sign-in — a long-lived token so headless turns survive a dead login.
+// ---------------------------------------------------------------------------
+// The normal login is a short-lived access token plus a rotating refresh token.
+// When the refresh fails ("OAuth session expired and could not be refreshed" —
+// seen after overnight expiry, or once a refresh token is revoked/rotated away),
+// every headless turn fails until someone runs /login in a terminal. `claude
+// setup-token` mints a ~1-year token for exactly this headless case; the CLI
+// uses it when it's in CLAUDE_CODE_OAUTH_TOKEN, with no refresh step to fail.
+//
+// We store it (Keychain on macOS, else a 0600 file) and use it ONLY when the
+// normal login is known-broken: it carries inference scope only, so the normal
+// login (full scopes — claude.ai connectors etc.) stays the first choice.
+// "Known-broken" = a turn on the normal login failed auth and the stored
+// credential hasn't changed since (a fresh /login changes it and switches us
+// back), or its refresh token has itself expired.
+const AUTH_FILE = path.join(os.homedir(), '.claude', 'claudenav-auth.json');
+const BACKUP_KC_SERVICE = 'ClaudeNav-long-lived-token';
+const BACKUP_TOKEN_RE = /^sk-ant-oat\d{2}-[A-Za-z0-9_-]{20,}$/;
+// { savedAt, store:'keychain'|'file', token? (file store only), backupBad, primaryBrokenFp }
+let authState = {};
+try { authState = JSON.parse(fs.readFileSync(AUTH_FILE, 'utf8')) || {}; } catch {}
+let backupToken = null;
+function saveAuthState() {
+  try { fs.writeFileSync(AUTH_FILE, JSON.stringify(authState), { mode: 0o600 }); fs.chmodSync(AUTH_FILE, 0o600); } catch {}
+}
+function loadBackupToken() {
+  if (authState.store === 'file') return authState.token || null;
+  if (authState.store === 'keychain') {
+    try {
+      return execFileSync('security', ['find-generic-password', '-s', BACKUP_KC_SERVICE, '-w'],
+        { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim() || null;
+    } catch { return null; }
+  }
+  return null;
+}
+backupToken = loadBackupToken();
+
+function storeBackupToken(token) {
+  if (process.platform === 'darwin') {
+    // `security -i` reads the command from stdin, so the secret never shows up
+    // in a process listing. BACKUP_TOKEN_RE guarantees no quotes/whitespace.
+    execFileSync('security', ['-i'], {
+      input: `add-generic-password -U -a ${shQuote(os.userInfo().username)} -s ${BACKUP_KC_SERVICE} -l "ClaudeNav long-lived Claude token" -w ${token}\n`,
+      stdio: ['pipe', 'ignore', 'pipe'],
+    });
+    authState = { ...authState, store: 'keychain', token: undefined };
+  } else {
+    authState = { ...authState, store: 'file', token };
+  }
+  authState.savedAt = Date.now();
+  authState.backupBad = false;
+  saveAuthState();
+  backupToken = token;
+}
+function clearBackupToken() {
+  if (authState.store === 'keychain') {
+    try { execFileSync('security', ['delete-generic-password', '-s', BACKUP_KC_SERVICE], { stdio: 'ignore' }); } catch {}
+  }
+  authState = { primaryBrokenFp: authState.primaryBrokenFp };
+  saveAuthState();
+  backupToken = null;
+}
+
+// Identifies one login without keeping the secret: changes whenever the user
+// signs in again (or the CLI rotates the refresh token).
+function credFp(c) {
+  if (!c) return 'none';
+  return crypto.createHash('sha256').update(String(c.refreshToken || c.accessToken)).digest('hex').slice(0, 16);
+}
+function primaryHealth() {
+  const c = readPrimaryCreds();
+  const now = Date.now();
+  if (authState.primaryBrokenFp && authState.primaryBrokenFp !== credFp(c)) {
+    authState.primaryBrokenFp = null;   // signed in again since — trust it again
+    saveAuthState();
+  }
+  const refreshExpired = !!(c && c.refreshTokenExpiresAt && Number(c.refreshTokenExpiresAt) < now
+    && Number(c.expiresAt || 0) < now + 60000);
+  return {
+    found: !!c,
+    broken: !c || !!authState.primaryBrokenFp || refreshExpired,
+    accessExpiresAt: c ? Number(c.expiresAt) || null : null,
+    refreshExpiresAt: c ? Number(c.refreshTokenExpiresAt) || null : null,
+  };
+}
+// Should the next headless turn run on the backup token? (A token the user
+// put in our environment themselves always wins — we leave it alone.)
+function shouldUseBackup() {
+  if (process.env.CLAUDE_CODE_OAUTH_TOKEN || !backupToken || authState.backupBad) return false;
+  return primaryHealth().broken;
+}
+function claudeEnv(useBackup) {
+  // PYTHONUNBUFFERED: see spawnTurn.
+  const env = { ...process.env, PYTHONUNBUFFERED: process.env.PYTHONUNBUFFERED || '1' };
+  if (useBackup && backupToken) env.CLAUDE_CODE_OAUTH_TOKEN = backupToken;
+  return env;
+}
+// A headless turn failed auth: remember which credential failed.
+function noteAuthFailure(usedBackup) {
+  if (usedBackup) authState.backupBad = true;
+  else authState.primaryBrokenFp = credFp(readPrimaryCreds());
+  saveAuthState();
+}
+function authStatus() {
+  return {
+    envToken: !!process.env.CLAUDE_CODE_OAUTH_TOKEN,
+    backup: {
+      set: !!backupToken, savedAt: authState.savedAt || null, bad: !!authState.backupBad,
+      hint: backupToken ? '…' + backupToken.slice(-4) : null,
+      store: backupToken ? authState.store : null,
+    },
+    primary: primaryHealth(),
+    usingBackup: shouldUseBackup(),
+    platform: process.platform,
+  };
+}
+// Check a pasted token against the API before saving it. Only a 401 is a
+// definite "bad token" — anything else (scope 403, network) is accepted, since
+// the token's real use is inference, which /v1/models doesn't exercise.
+function verifyToken(token, cb) {
+  const req = https.request('https://api.anthropic.com/v1/models?limit=1', {
+    method: 'GET', timeout: 10000,
+    headers: { 'Authorization': `Bearer ${token}`, 'anthropic-version': '2023-06-01', 'anthropic-beta': 'oauth-2025-04-20' },
+  }, (resp) => { resp.resume(); cb(resp.statusCode === 401 ? new Error('Claude rejected that token — create a new one with `claude setup-token` and paste the whole sk-ant-oat… line') : null); });
+  req.on('timeout', () => req.destroy(new Error('timeout')));
+  req.on('error', () => cb(null));
+  req.end();
 }
 
 // Background-refreshed cache of the usage endpoint (networked; don't block).
@@ -2898,7 +3074,7 @@ function assessSession(sessionId, cb) {
   const args = ['--resume', sessionId, '-p', prompt, '--output-format', 'json'];
   if (SKIP_PERMS) args.push('--dangerously-skip-permissions');
 
-  const child = execFile(CLAUDE_BIN, args, { cwd, maxBuffer: 64 * 1024 * 1024 }, (err, stdout) => {
+  const child = execFile(CLAUDE_BIN, args, { cwd, maxBuffer: 64 * 1024 * 1024, env: claudeEnv(shouldUseBackup()) }, (err, stdout) => {
     const e = runningChats.get(sessionId); if (e && e.timer) clearTimeout(e.timer);
     runningChats.delete(sessionId);
     if (err && !(e && e.killed)) return cb(new Error('assessment failed'));
@@ -2941,7 +3117,7 @@ function handoverSession(sessionId, cb) {
   const briefArgs = ['--resume', sessionId, '-p', briefPrompt, '--output-format', 'json'];
   if (SKIP_PERMS) briefArgs.push('--dangerously-skip-permissions');
 
-  const child = execFile(CLAUDE_BIN, briefArgs, { cwd, maxBuffer: 64 * 1024 * 1024 }, (err, stdout) => {
+  const child = execFile(CLAUDE_BIN, briefArgs, { cwd, maxBuffer: 64 * 1024 * 1024, env: claudeEnv(shouldUseBackup()) }, (err, stdout) => {
     const e = runningChats.get(sessionId); if (e && e.timer) clearTimeout(e.timer);
     runningChats.delete(sessionId);
     if (err && !(e && e.killed)) return cb(new Error('handover brief failed'));
@@ -2958,7 +3134,7 @@ function handoverSession(sessionId, cb) {
       + 'Reply with a one-line acknowledgement and the immediate next step.\n\n--- HANDOFF BRIEF ---\n' + brief;
     const seedArgs = ['--session-id', newId, '-p', seed, '--output-format', 'json'];
     if (SKIP_PERMS) seedArgs.push('--dangerously-skip-permissions');
-    execFile(CLAUDE_BIN, seedArgs, { cwd, maxBuffer: 64 * 1024 * 1024 }, (err2) => {
+    execFile(CLAUDE_BIN, seedArgs, { cwd, maxBuffer: 64 * 1024 * 1024, env: claudeEnv(shouldUseBackup()) }, (err2) => {
       if (err2) return cb(new Error('wrote brief but failed to seed the new session'));
       cb(null, { newSession: newId, brief });
     });
@@ -3328,6 +3504,31 @@ const server = http.createServer((req, res) => {
       openUrl(body.url, (e, info) => {
         if (e) return sendJSON(res, 400, { error: e.message });
         sendJSON(res, 200, { ok: true, ...info });
+      });
+    });
+  }
+
+  if (url.pathname === '/api/auth-status' && req.method === 'GET') {
+    return sendJSON(res, 200, authStatus());
+  }
+
+  // Save (or, with token:null, remove) the long-lived backup token.
+  if (url.pathname === '/api/auth-token' && req.method === 'POST') {
+    return readBody(req, (err, body) => {
+      if (err) return sendJSON(res, 400, { error: 'bad json' });
+      if (body.token == null) { clearBackupToken(); return sendJSON(res, 200, { ok: true, ...authStatus() }); }
+      // Tolerate a paste with surrounding text/whitespace: pull out the token.
+      const m = /sk-ant-oat\d{2}-[A-Za-z0-9_-]{20,}/.exec(String(body.token));
+      const token = m && m[0];
+      if (!token || !BACKUP_TOKEN_RE.test(token)) {
+        return sendJSON(res, 400, { error: 'That doesn’t look like a Claude token — it should start with sk-ant-oat' });
+      }
+      verifyToken(token, (vErr) => {
+        if (vErr) return sendJSON(res, 400, { error: vErr.message });
+        try { storeBackupToken(token); } catch (e) {
+          return sendJSON(res, 500, { error: 'Could not save the token: ' + ((e.stderr && String(e.stderr).trim()) || e.message) });
+        }
+        sendJSON(res, 200, { ok: true, ...authStatus() });
       });
     });
   }
