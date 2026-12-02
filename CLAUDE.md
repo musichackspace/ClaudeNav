@@ -91,6 +91,13 @@ removes both agents.
   terminal-equivalent fix for "my message sat queued for minutes behind a
   background retry/upload". Input is closed once the turn is idle (`result`
   seen, no background tasks, 1.5s grace — `endInputWhenIdle`) so the CLI exits.
+  Only a result that answers *user input* counts (`owesReply`): one tagged
+  `origin.kind:"task-notification"` doesn't — on resume the CLI first answers a
+  leftover notification from the previous turn with a zero-turn result, and
+  treating that as the reply closed stdin seconds in, stranding every later
+  message behind a long-lived background task (e.g. a preview `http.server`).
+  As a backstop, `tick` flushes any queued messages into a turn that can still
+  take input.
   EOF is graceful (finishes work, waits for background tasks), so a server
   restart can't kill a turn; a **reattached** turn has no stdin, so messages to
   it fall back to the per-session queue (one-at-a-time, drained on exit), as do

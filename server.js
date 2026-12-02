@@ -1280,8 +1280,20 @@ function trackActivity(e, o) {
              && o.message.content.some(b => b.type === 'tool_result')) {
     e.curTool = null;
   } else if (o.type === 'result') {
-    e.replied = true; e.repliedAt = now; e.curTool = null;
-    endInputWhenIdle(e); // no-op while background tasks remain (bg is set before the result)
+    e.curTool = null;
+    // A result tagged origin.kind "task-notification" answers a background-task
+    // notification, not the user. On resume the CLI flushes a leftover
+    // notification from the previous turn ("didn't finish before the previous
+    // session ended") and emits a zero-turn result for it *before* it starts on
+    // the user's message. Treating that as the reply closed stdin ~1.5s in —
+    // the turn then started a long-lived background task (a preview server),
+    // never exited, and every later message queued behind it forever.
+    const forNotification = o.origin && o.origin.kind === 'task-notification';
+    if (!forNotification) e.owesReply = false;
+    if (!e.owesReply) {
+      e.replied = true; e.repliedAt = now;
+      endInputWhenIdle(e); // no-op while background tasks remain (bg is set before the result)
+    }
   } else if (o.type === 'system') {
     if (o.subtype === 'task_started') (e.taskStart || (e.taskStart = {}))[o.task_id] = now;
     else if (o.subtype === 'background_tasks_changed') {
@@ -1454,6 +1466,15 @@ function tick(sessionId) {
   const e = runningChats.get(sessionId);
   if (!e) return;
   pumpLogs(sessionId, false);
+  // Messages queued while this turn couldn't take input (or left over when
+  // drainQueue spawned it with just the first one) go straight in once it can,
+  // in order — instead of waiting for a turn that may idle on a long-lived
+  // background task for hours.
+  const q = chatQueues.get(sessionId);
+  if (q && q.length && canInject(e)) {
+    while (q.length && injectMessage(sessionId, q[0].text)) q.shift();
+    persistQueue();
+  }
   // A reattached turn (no child handle) is done when its pid is gone. NOT at its
   // first `result`: a `-p` turn stays alive after replying while its background
   // tasks run (and emits another result per task notification) — finalizing at
@@ -1625,6 +1646,7 @@ function armStallGuard(sessionId, e) {
 function writeUserMessage(e, text) {
   e.stdin.write(JSON.stringify({ type: 'user', message: { role: 'user', content: text } }) + '\n');
   e.replied = false;         // a reply is now owed — don't close input before it
+  e.owesReply = true;        // cleared only by a result that answers user input (see trackActivity)
   e.lastInputAt = Date.now();
 }
 
@@ -1658,7 +1680,7 @@ function endInputWhenIdle(e) {
   if (!e.stdin || e.inputEnded) return;
   clearTimeout(e.endTimer);
   e.endTimer = setTimeout(() => {
-    if (e.inputEnded || !e.replied || (e.bg && e.bg.length)) return;
+    if (e.inputEnded || !e.replied || e.owesReply || (e.bg && e.bg.length)) return;
     if (Date.now() - (e.lastInputAt || 0) < INPUT_GRACE_MS) return endInputWhenIdle(e);
     e.inputEnded = true;
     try { e.stdin.end(); } catch {}
