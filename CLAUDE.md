@@ -413,6 +413,18 @@ removes both agents.
   `siteStatus` filters such paths out of `status --porcelain`; and the
   "is the tree clean enough" guards use `--porcelain -uno` (untracked files don't
   block a fast-forward — git refuses on its own if one would be clobbered).
+- **Artifact previews** (frontend only): `md()` tags fenced code blocks that are
+  a whole page — ```` ```html ````/```` ```svg ````, an unlabeled block starting
+  `<!doctype html`/`<html`/`<svg`, or ```` ```jsx ````/```` ```tsx ```` with an
+  `export default` — with a **▶ Preview** bar (`artifactKind`, `registerArtifact`;
+  code kept in the `ARTIFACTS` map keyed by a content hash, so the 2s poll
+  re-render reuses it). Preview opens `#artOverlay` with an iframe `srcdoc`,
+  `sandbox` **without** `allow-same-origin` (opaque origin: no access to
+  ClaudeNav's DOM/storage or same-origin API calls) — keep it that way. React
+  runs like claude.ai artifacts: Babel (TS+JSX) compiled in-frame, Tailwind CDN,
+  bare imports rewritten to esm.sh with React pinned to 18.3.1 (`reactArtifactDoc`);
+  needs network. Esc closes only the preview — unless focus is inside the
+  iframe (an opaque frame's keys can't reach us; ×/backdrop still work).
 - The Markdown renderer uses **space-delimited** placeholders (` CB0 `, ` IMG… `);
   an earlier edit corrupted these to null bytes and made the file read as binary —
   keep them spaces.
